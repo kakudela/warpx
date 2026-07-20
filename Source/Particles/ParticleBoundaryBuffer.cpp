@@ -162,6 +162,8 @@ struct CopyAndTimestamp {
     amrex::Real m_dt;
     int m_idim;
     int m_iside;
+    amrex::Real m_wall_pos;
+    amrex::ParticleReal m_mass;
 
 
     template <typename DstData, typename SrcData>
@@ -181,8 +183,46 @@ struct CopyAndTimestamp {
         }
 
         dst.m_runtime_idata[m_step_index][dst_i] = m_step;
+
+#if defined(WARPX_DIM_3D)
+        // The scrape check runs after the position push, so the recorded
+        // position is up to one step past the domain boundary. Rewind the
+        // particle along its (straight-line) position push so that it is
+        // stored exactly on the boundary plane it crossed, and record the
+        // sub-step crossing time (same conventions as the embedded-boundary
+        // scraping in FindEmbeddedBoundaryIntersection).
+        amrex::ParticleReal xp = dst.m_rdata[PIdx::x][dst_i];
+        amrex::ParticleReal yp = dst.m_rdata[PIdx::y][dst_i];
+        amrex::ParticleReal zp = dst.m_rdata[PIdx::z][dst_i];
+        amrex::ParticleReal const ux = dst.m_rdata[PIdx::ux][dst_i];
+        amrex::ParticleReal const uy = dst.m_rdata[PIdx::uy][dst_i];
+        amrex::ParticleReal const uz = dst.m_rdata[PIdx::uz][dst_i];
+
+        // Velocity: displacement of UpdatePosition over unit time, which
+        // reuses the pusher's exact massive/photon velocity conventions.
+        amrex::ParticleReal vx = 0._prt, vy = 0._prt, vz = 0._prt;
+        UpdatePosition(vx, vy, vz, ux, uy, uz, 1.0_rt, m_mass);
+
+        const amrex::ParticleReal pos_dim = (m_idim == 0) ? xp : ((m_idim == 1) ? yp : zp);
+        const amrex::ParticleReal v_dim = (m_idim == 0) ? vx : ((m_idim == 1) ? vy : vz);
+        amrex::Real dt_overshoot = 0._rt;
+        if (v_dim != 0._prt) {
+            dt_overshoot = static_cast<amrex::Real>((pos_dim - m_wall_pos) / v_dim);
+        }
+        dt_overshoot = amrex::Clamp(dt_overshoot, 0._rt, m_dt);
+
+        UpdatePosition(xp, yp, zp, ux, uy, uz, -dt_overshoot, m_mass);
+        dst.m_rdata[PIdx::x][dst_i] = xp;
+        dst.m_rdata[PIdx::y][dst_i] = yp;
+        dst.m_rdata[PIdx::z][dst_i] = zp;
+
+        dst.m_runtime_rdata[m_delta_index][dst_i] = m_dt - dt_overshoot;
+        dst.m_runtime_rdata[m_time_index][dst_i] = m_cur_time + (m_dt - dt_overshoot);
+#else
+        amrex::ignore_unused(m_wall_pos, m_mass);
         dst.m_runtime_rdata[m_delta_index][dst_i] = 0._rt; //delta_fraction is initialized to zero
         dst.m_runtime_rdata[m_time_index][dst_i] = m_cur_time;
+#endif
 
         //calculation of the normal to the boundary
         std::array<double, 3> n = {0.0, 0.0, 0.0};
@@ -456,10 +496,12 @@ void ParticleBoundaryBuffer::gatherParticlesFromDomainBoundaries (MultiParticleC
                           const int time_scraped_index = buf.GetRealCompIndex("timeScraped") - WarpXParticleContainer::NArrayReal;
                           const int normal_index = buf.GetRealCompIndex("nx") - WarpXParticleContainer::NArrayReal;
                           const int step = warpx_instance.getistep(0);
+                          const amrex::Real wall_pos = (iside == 0) ? plo[idim] : phi[idim];
                           amrex::filterAndTransformParticles(ptile_buffer, ptile,
                                                              predicate,
                                                              CopyAndTimestamp{step_scraped_index, delta_index, time_scraped_index, normal_index,
-                                                                              step, cur_time, dt, idim, iside},
+                                                                              step, cur_time, dt, idim, iside,
+                                                                              wall_pos, pc.getMass()},
                                                              0, dst_index);
                         }
                     }
