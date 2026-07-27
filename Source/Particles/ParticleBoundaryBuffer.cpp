@@ -193,8 +193,12 @@ struct CopyAndTimestamp {
     amrex::Real m_dt;
     int m_idim;
     int m_iside;
+    // >>> KUDELA CHANGE (1/3): extra inputs for exact-boundary scraping <<<
+    // m_wall_pos: coordinate of the crossed wall plane (plo/phi along m_idim)
+    // m_mass:     species mass, used to recover the velocity for the rewind
     amrex::Real m_wall_pos;
     amrex::ParticleReal m_mass;
+    // >>> END KUDELA CHANGE (1/3) <<<
 
 
     template <typename DstData, typename SrcData>
@@ -215,6 +219,10 @@ struct CopyAndTimestamp {
 
         dst.m_runtime_idata[m_step_index][dst_i] = m_step;
 
+        // >>> KUDELA CHANGE (2/3): freeze scraped particle exactly on the wall <<<
+        // Everything between this marker and "END KUDELA CHANGE (2/3)" replaces the
+        // original two lines, which simply recorded the overshot position with
+        // deltaTimeScraped = 0. See the block comment below for the method.
 #if defined(WARPX_DIM_3D)
         // The scrape check runs after the position push, so the recorded
         // position is up to one step past the domain boundary. Rewind the
@@ -247,13 +255,24 @@ struct CopyAndTimestamp {
         dst.m_rdata[PIdx::y][dst_i] = yp;
         dst.m_rdata[PIdx::z][dst_i] = zp;
 
-        dst.m_runtime_rdata[m_delta_index][dst_i] = m_dt - dt_overshoot;
-        dst.m_runtime_rdata[m_time_index][dst_i] = m_cur_time + (m_dt - dt_overshoot);
+        // m_cur_time is the END-of-step time (WarpXEvolve.cpp does cur_time += dt
+        // before calling the scraper), i.e. the time of the overshot position.
+        // The crossing happened dt_overshoot earlier, so the true crossing time
+        // is m_cur_time - dt_overshoot. deltaTimeScraped is that sub-step rollback,
+        // giving timeScraped = m_cur_time - deltaTimeScraped.
+        // (NOTE: the embedded-boundary scraper FindEmbeddedBoundaryIntersection
+        // still uses the old m_cur_time + (m_dt - ...) form, which overshoots the
+        // crossing time by one dt; that upstream path is left untouched here.)
+        dst.m_runtime_rdata[m_delta_index][dst_i] = dt_overshoot;
+        dst.m_runtime_rdata[m_time_index][dst_i] = m_cur_time - dt_overshoot;
 #else
+        // Non-3D geometries keep the original behavior (position unchanged,
+        // deltaTimeScraped = 0): RZ/2D/1D need different coordinate handling.
         amrex::ignore_unused(m_wall_pos, m_mass);
         dst.m_runtime_rdata[m_delta_index][dst_i] = 0._rt; //delta_fraction is initialized to zero
         dst.m_runtime_rdata[m_time_index][dst_i] = m_cur_time;
 #endif
+        // >>> END KUDELA CHANGE (2/3) <<<
 
         //calculation of the normal to the boundary
         std::array<double, 3> n = {0.0, 0.0, 0.0};
@@ -528,6 +547,9 @@ void ParticleBoundaryBuffer::gatherParticlesFromDomainBoundaries (MultiParticleC
                           const int time_scraped_index = buf.GetRealCompIndex("timeScraped") - WarpXParticleContainer::NArrayReal;
                           const int normal_index = buf.GetRealCompIndex("nx") - WarpXParticleContainer::NArrayReal;
                           const int step = warpx_instance.getistep(0);
+                          // >>> KUDELA CHANGE (3/3): pass wall position + mass to the functor <<<
+                          // wall_pos is the plane the particle crossed (low side -> plo, high side -> phi);
+                          // pc.getMass() lets the functor recover the velocity for the rewind above.
                           const amrex::Real wall_pos = (iside == 0) ? plo[idim] : phi[idim];
                           amrex::filterAndTransformParticles(ptile_buffer, ptile,
                                                              predicate,
@@ -535,6 +557,7 @@ void ParticleBoundaryBuffer::gatherParticlesFromDomainBoundaries (MultiParticleC
                                                                               step, cur_time, dt, idim, iside,
                                                                               wall_pos, pc.getMass()},
                                                              0, dst_index);
+                          // >>> END KUDELA CHANGE (3/3) <<<
                         }
                     }
                 }
