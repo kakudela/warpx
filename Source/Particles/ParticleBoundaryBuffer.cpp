@@ -27,6 +27,19 @@
 using namespace amrex::literals;
 
 
+// fix_kk: how long ago a particle crossed a wall, up to a per-particle scale
+// factor. The distance past the wall divided by the momentum along that axis;
+// the momentum-to-velocity factor is common to all three axes, so it cancels
+// when these are compared with each other. Larger value means crossed earlier.
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+amrex::Real WallCrossingAge (amrex::ParticleReal pos_dim,
+                             amrex::ParticleReal u_dim,
+                             amrex::Real wall_pos) noexcept
+{
+    if (u_dim == 0._prt) { return 0._rt; }
+    return static_cast<amrex::Real>((pos_dim - wall_pos) / u_dim);
+}
+
 struct IsOutsideDomainBoundary {
     amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> m_plo;
     amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> m_phi;
@@ -39,12 +52,37 @@ struct IsOutsideDomainBoundary {
                     int ip, const amrex::RandomEngine& /*engine*/) const noexcept
     {
         const auto& p = src.getSuperParticle(ip);
-        if (m_iside == 0) {
-            if (p.pos(m_idim) < m_plo[m_idim]) { return 1; }
-        } else {
-            if (p.pos(m_idim) >= m_phi[m_idim]) { return 1; }
+
+        const bool outside_mine = (m_iside == 0) ? (p.pos(m_idim) <  m_plo[m_idim])
+                                                 : (p.pos(m_idim) >= m_phi[m_idim]);
+        if (!outside_mine) { return 0; }
+
+#if defined(WARPX_DIM_3D)
+        // fix_kk: one push can carry a particle past two or three walls at once
+        // (a corner), and each wall would otherwise scrape its own copy. The
+        // particle physically left at the wall it reached first, so only that
+        // wall claims it; the later crossings never happened. Every wall runs
+        // this same test independently and exactly one of them succeeds, so the
+        // output holds one record per particle with no duplicates to clean up.
+        const amrex::Real my_wall = (m_iside == 0) ? m_plo[m_idim] : m_phi[m_idim];
+        const amrex::ParticleReal u[3] = { src.m_rdata[PIdx::ux][ip],
+                                           src.m_rdata[PIdx::uy][ip],
+                                           src.m_rdata[PIdx::uz][ip] };
+        const amrex::Real my_age = WallCrossingAge(p.pos(m_idim), u[m_idim], my_wall);
+
+        for (int d = 0; d < 3; ++d) {
+            if (d == m_idim) { continue; }
+            const bool out_lo = (p.pos(d) <  m_plo[d]);
+            const bool out_hi = (p.pos(d) >= m_phi[d]);
+            if (!out_lo && !out_hi) { continue; }
+            const amrex::Real wall_d = out_lo ? m_plo[d] : m_phi[d];
+            const amrex::Real age_d = WallCrossingAge(p.pos(d), u[d], wall_d);
+            // Another wall was crossed earlier, so it owns this particle.
+            // Equal ages are broken by axis order so that exactly one wins.
+            if (age_d > my_age || (age_d == my_age && d < m_idim)) { return 0; }
         }
-        return 0;
+#endif
+        return 1;
     }
 };
 
@@ -193,12 +231,9 @@ struct CopyAndTimestamp {
     amrex::Real m_dt;
     int m_idim;
     int m_iside;
-    // >>> KUDELA CHANGE (1/3): extra inputs for exact-boundary scraping <<<
-    // m_wall_pos: coordinate of the crossed wall plane (plo/phi along m_idim)
-    // m_mass:     species mass, used to recover the velocity for the rewind
-    amrex::Real m_wall_pos;
-    amrex::ParticleReal m_mass;
-    // >>> END KUDELA CHANGE (1/3) <<<
+    // fix_kk: the rewind needs to know where the wall is and the particle mass.
+    amrex::Real m_wall_pos;         // coordinate of the crossed wall plane (plo/phi along m_idim)
+    amrex::ParticleReal m_mass;     // species mass, to turn momentum into velocity
 
 
     template <typename DstData, typename SrcData>
@@ -219,17 +254,16 @@ struct CopyAndTimestamp {
 
         dst.m_runtime_idata[m_step_index][dst_i] = m_step;
 
-        // >>> KUDELA CHANGE (2/3): freeze scraped particle exactly on the wall <<<
-        // Everything between this marker and "END KUDELA CHANGE (2/3)" replaces the
-        // original two lines, which simply recorded the overshot position with
-        // deltaTimeScraped = 0. See the block comment below for the method.
+        // fix_kk: freeze the scraped particle exactly on the wall, and record the
+        // true sub-step crossing time. Replaces the original two lines, which kept
+        // the overshot position and set deltaTimeScraped = 0.
+        //
+        // The out-of-bounds check runs after a full position push, so the particle
+        // sits up to one step past the wall. Since the push is a straight line, we
+        // rewind it along its own trajectory back onto the boundary plane it crossed.
+        // (Same idea as the embedded-boundary scraper, FindEmbeddedBoundaryIntersection.)
 #if defined(WARPX_DIM_3D)
-        // The scrape check runs after the position push, so the recorded
-        // position is up to one step past the domain boundary. Rewind the
-        // particle along its (straight-line) position push so that it is
-        // stored exactly on the boundary plane it crossed, and record the
-        // sub-step crossing time (same conventions as the embedded-boundary
-        // scraping in FindEmbeddedBoundaryIntersection).
+        // Current (overshot) position and the momentum defining the straight-line push.
         amrex::ParticleReal xp = dst.m_rdata[PIdx::x][dst_i];
         amrex::ParticleReal yp = dst.m_rdata[PIdx::y][dst_i];
         amrex::ParticleReal zp = dst.m_rdata[PIdx::z][dst_i];
@@ -237,11 +271,15 @@ struct CopyAndTimestamp {
         amrex::ParticleReal const uy = dst.m_rdata[PIdx::uy][dst_i];
         amrex::ParticleReal const uz = dst.m_rdata[PIdx::uz][dst_i];
 
-        // Velocity: displacement of UpdatePosition over unit time, which
-        // reuses the pusher's exact massive/photon velocity conventions.
+        // Recover the coordinate velocity from the momentum by letting the pusher
+        // itself advance a zero vector over unit time. This reuses WarpX's exact
+        // velocity handling, so massive particles and photons are both correct.
         amrex::ParticleReal vx = 0._prt, vy = 0._prt, vz = 0._prt;
         UpdatePosition(vx, vy, vz, ux, uy, uz, 1.0_rt, m_mass);
 
+        // Only the axis normal to the wall matters. How far past the wall the
+        // particle sits, divided by its speed along that axis, is the time it
+        // overshot by (clamped to one step for safety).
         const amrex::ParticleReal pos_dim = (m_idim == 0) ? xp : ((m_idim == 1) ? yp : zp);
         const amrex::ParticleReal v_dim = (m_idim == 0) ? vx : ((m_idim == 1) ? vy : vz);
         amrex::Real dt_overshoot = 0._rt;
@@ -250,29 +288,29 @@ struct CopyAndTimestamp {
         }
         dt_overshoot = amrex::Clamp(dt_overshoot, 0._rt, m_dt);
 
+        // Replay the push backwards by that overshoot time: the normal coordinate
+        // lands exactly on the wall, the others follow the true trajectory.
         UpdatePosition(xp, yp, zp, ux, uy, uz, -dt_overshoot, m_mass);
         dst.m_rdata[PIdx::x][dst_i] = xp;
         dst.m_rdata[PIdx::y][dst_i] = yp;
         dst.m_rdata[PIdx::z][dst_i] = zp;
 
-        // m_cur_time is the END-of-step time (WarpXEvolve.cpp does cur_time += dt
-        // before calling the scraper), i.e. the time of the overshot position.
-        // The crossing happened dt_overshoot earlier, so the true crossing time
-        // is m_cur_time - dt_overshoot. deltaTimeScraped is that sub-step rollback,
-        // giving timeScraped = m_cur_time - deltaTimeScraped.
-        // (NOTE: the embedded-boundary scraper FindEmbeddedBoundaryIntersection
-        // still uses the old m_cur_time + (m_dt - ...) form, which overshoots the
-        // crossing time by one dt; that upstream path is left untouched here.)
+        // m_cur_time is the end-of-step time (WarpXEvolve.cpp advances cur_time by
+        // dt before calling the scraper), i.e. the time of the overshot position.
+        // The crossing happened dt_overshoot earlier, so timeScraped = m_cur_time
+        // - dt_overshoot, with deltaTimeScraped holding that rollback.
+        // Note: the embedded-boundary scraper still uses the older m_cur_time +
+        // (m_dt - ...) form, which lands one dt too late; left untouched here.
         dst.m_runtime_rdata[m_delta_index][dst_i] = dt_overshoot;
         dst.m_runtime_rdata[m_time_index][dst_i] = m_cur_time - dt_overshoot;
 #else
-        // Non-3D geometries keep the original behavior (position unchanged,
-        // deltaTimeScraped = 0): RZ/2D/1D need different coordinate handling.
+        // Non-3D builds (RZ/2D/1D) use different coordinates, so keep the original
+        // behavior: position unchanged, deltaTimeScraped = 0.
         amrex::ignore_unused(m_wall_pos, m_mass);
         dst.m_runtime_rdata[m_delta_index][dst_i] = 0._rt; //delta_fraction is initialized to zero
         dst.m_runtime_rdata[m_time_index][dst_i] = m_cur_time;
 #endif
-        // >>> END KUDELA CHANGE (2/3) <<<
+        // end fix_kk
 
         //calculation of the normal to the boundary
         std::array<double, 3> n = {0.0, 0.0, 0.0};
@@ -547,9 +585,8 @@ void ParticleBoundaryBuffer::gatherParticlesFromDomainBoundaries (MultiParticleC
                           const int time_scraped_index = buf.GetRealCompIndex("timeScraped") - WarpXParticleContainer::NArrayReal;
                           const int normal_index = buf.GetRealCompIndex("nx") - WarpXParticleContainer::NArrayReal;
                           const int step = warpx_instance.getistep(0);
-                          // >>> KUDELA CHANGE (3/3): pass wall position + mass to the functor <<<
-                          // wall_pos is the plane the particle crossed (low side -> plo, high side -> phi);
-                          // pc.getMass() lets the functor recover the velocity for the rewind above.
+                          // fix_kk: pass the crossed wall plane (low -> plo, high -> phi)
+                          // and the species mass, which the rewind above needs.
                           const amrex::Real wall_pos = (iside == 0) ? plo[idim] : phi[idim];
                           amrex::filterAndTransformParticles(ptile_buffer, ptile,
                                                              predicate,
@@ -557,7 +594,6 @@ void ParticleBoundaryBuffer::gatherParticlesFromDomainBoundaries (MultiParticleC
                                                                               step, cur_time, dt, idim, iside,
                                                                               wall_pos, pc.getMass()},
                                                              0, dst_index);
-                          // >>> END KUDELA CHANGE (3/3) <<<
                         }
                     }
                 }
