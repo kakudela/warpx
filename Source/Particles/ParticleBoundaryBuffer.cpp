@@ -27,7 +27,7 @@
 using namespace amrex::literals;
 
 
-// fix_kk: how long ago a particle crossed a wall, up to a per-particle scale
+// FCCEE-SCRAPE-FIX: how long ago a particle crossed a wall, up to a per-particle scale
 // factor. The distance past the wall divided by the momentum along that axis;
 // the momentum-to-velocity factor is common to all three axes, so it cancels
 // when these are compared with each other. Larger value means crossed earlier.
@@ -58,7 +58,7 @@ struct IsOutsideDomainBoundary {
         if (!outside_mine) { return 0; }
 
 #if defined(WARPX_DIM_3D)
-        // fix_kk: one push can carry a particle past two or three walls at once
+        // FCCEE-SCRAPE-FIX: one push can carry a particle past two or three walls at once
         // (a corner), and each wall would otherwise scrape its own copy. The
         // particle physically left at the wall it reached first, so only that
         // wall claims it; the later crossings never happened. Every wall runs
@@ -149,7 +149,7 @@ struct FindEmbeddedBoundaryIntersection {
 
         // Also record the real time on the destination
         dst.m_runtime_idata[m_step_index][dst_i] = m_step;
-        // fix_kk: match the domain-boundary convention above. The bisection
+        // FCCEE-SCRAPE-FIX: match the domain-boundary convention above. The bisection
         // rewinds the particle by dt_fraction*m_dt, so that is how long before
         // the end of the step the crossing happened, and m_cur_time is the
         // end-of-step time (WarpXEvolve.cpp advances cur_time before scraping).
@@ -206,7 +206,7 @@ struct CopyAndTimestamp {
     amrex::Real m_dt;
     int m_idim;
     int m_iside;
-    // fix_kk: the rewind needs to know where the wall is and the particle mass.
+    // FCCEE-SCRAPE-FIX: the rewind needs to know where the wall is and the particle mass.
     amrex::Real m_wall_pos;         // coordinate of the crossed wall plane (plo/phi along m_idim)
     amrex::ParticleReal m_mass;     // species mass, to turn momentum into velocity
 
@@ -229,7 +229,7 @@ struct CopyAndTimestamp {
 
         dst.m_runtime_idata[m_step_index][dst_i] = m_step;
 
-        // fix_kk: freeze the scraped particle exactly on the wall, and record the
+        // FCCEE-SCRAPE-FIX: freeze the scraped particle exactly on the wall, and record the
         // true sub-step crossing time. Replaces the original two lines, which kept
         // the overshot position and set deltaTimeScraped = 0.
         //
@@ -285,7 +285,7 @@ struct CopyAndTimestamp {
         dst.m_runtime_rdata[m_delta_index][dst_i] = 0._rt; //delta_fraction is initialized to zero
         dst.m_runtime_rdata[m_time_index][dst_i] = m_cur_time;
 #endif
-        // end fix_kk
+        // end FCCEE-SCRAPE-FIX
 
         //calculation of the normal to the boundary
         std::array<double, 3> n = {0.0, 0.0, 0.0};
@@ -559,7 +559,7 @@ void ParticleBoundaryBuffer::gatherParticlesFromDomainBoundaries (MultiParticleC
                           const int time_scraped_index = buf.GetRealCompIndex("timeScraped") - WarpXParticleContainer::NArrayReal;
                           const int normal_index = buf.GetRealCompIndex("nx") - WarpXParticleContainer::NArrayReal;
                           const int step = warpx_instance.getistep(0);
-                          // fix_kk: pass the crossed wall plane (low -> plo, high -> phi)
+                          // FCCEE-SCRAPE-FIX: pass the crossed wall plane (low -> plo, high -> phi)
                           // and the species mass, which the rewind above needs.
                           const amrex::Real wall_pos = (iside == 0) ? plo[idim] : phi[idim];
                           amrex::filterAndTransformParticles(ptile_buffer, ptile,
