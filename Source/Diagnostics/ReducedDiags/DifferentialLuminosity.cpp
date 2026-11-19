@@ -184,6 +184,7 @@ void DifferentialLuminosity::ComputeDiags (int step)
             amrex::ParticleReal * const AMREX_RESTRICT u1x = soa_1.m_rdata[PIdx::ux];
             amrex::ParticleReal * const AMREX_RESTRICT u1y = soa_1.m_rdata[PIdx::uy]; // v*gamma=p/m
             amrex::ParticleReal * const AMREX_RESTRICT u1z = soa_1.m_rdata[PIdx::uz];
+            uint64_t * const AMREX_RESTRICT idcpu1 = soa_1.m_idcpu;   // fix_kk
             bool const species1_is_photon = species_1.AmIA<PhysicalSpecies::photon>();
 
             // Species 2
@@ -195,6 +196,7 @@ void DifferentialLuminosity::ComputeDiags (int step)
             amrex::ParticleReal * const AMREX_RESTRICT u2x = soa_2.m_rdata[PIdx::ux];
             amrex::ParticleReal * const AMREX_RESTRICT u2y = soa_2.m_rdata[PIdx::uy];
             amrex::ParticleReal * const AMREX_RESTRICT u2z = soa_2.m_rdata[PIdx::uz];
+            uint64_t * const AMREX_RESTRICT idcpu2 = soa_2.m_idcpu;   // fix_kk
             bool const species2_is_photon = species_2.AmIA<PhysicalSpecies::photon>();
 
             // Extract low-level data
@@ -248,6 +250,22 @@ void DifferentialLuminosity::ComputeDiags (int step)
                     index_type const j_1 = indices_1[i_1];
                     index_type const j_2 = indices_2[i_2];
 
+                    // fix_kk: advance the two cursors up front, so that every
+                    // `continue` below still steps them. As written upstream the
+                    // out-of-range-bin `continue` skipped these increments while
+                    // `k` kept advancing, desynchronising i_1/i_2 from k and
+                    // re-reading the same macroparticle on later iterations.
+                    if (max_N == NI1) { i_1 += min_N; }
+                    if (max_N == NI2) { i_2 += min_N; }
+
+                    // fix_kk: skip particles that have already been removed from
+                    // the simulation (scraped at a boundary, or otherwise
+                    // invalidated). Their momentum and weight are stale, which
+                    // puts nonsense entries in arbitrary bins. The binary
+                    // collision modules guard on this; this diagnostic did not.
+                    if (idcpu1[j_1] == amrex::ParticleIdCpus::Invalid ||
+                        idcpu2[j_2] == amrex::ParticleIdCpus::Invalid) { continue; }
+
                     Real p1t=0, p1x=0, p1y=0, p1z=0; // components of 4-momentum of particle 1
                     Real const u1_sq =  u1x[j_1]*u1x[j_1] + u1y[j_1]*u1y[j_1] + u1z[j_1]*u1z[j_1];
                     if (species1_is_photon) {
@@ -278,8 +296,17 @@ void DifferentialLuminosity::ComputeDiags (int step)
                         p2z = m2*u2z[j_2];
                     }
 
+                    // fix_kk: Mandelstam s is a difference of large, nearly equal
+                    // terms. For a nearly-collinear ultrarelativistic pair it
+                    // cancels to O(1/gamma^2) of its terms and can land on a small
+                    // negative value even in double precision, making E_com NaN
+                    // and putting the entry in an arbitrary bin. Guard it.
+                    Real const s_over_c2 = m1*m1*c2 + m2*m2*c2
+                                         + 2*(p1t*p2t - p1x*p2x - p1y*p2y - p1z*p2z);
+                    if (!(s_over_c2 > 0)) { continue; }
+
                     // center of mass energy in eV
-                    Real const E_com = c_over_qe * std::sqrt(m1*m1*c2 + m2*m2*c2 + 2*(p1t*p2t - p1x*p2x - p1y*p2y - p1z*p2z));
+                    Real const E_com = c_over_qe * std::sqrt(s_over_c2);
 
                     // determine particle bin
                     int const bin = int(Math::floor((E_com-bin_min)/bin_size));
@@ -300,20 +327,32 @@ void DifferentialLuminosity::ComputeDiags (int step)
 
                     Real const radicand = beta1_sq + beta2_sq - 2*beta1_dot_beta2 - beta1_sq*beta2_sq + beta1_dot_beta2*beta1_dot_beta2;
 
+                    // fix_kk: same cancellation as above -- (v1-v2)^2 and
+                    // (v1 x v2)^2 are both ~0 for a collinear pair, so their
+                    // difference can go negative numerically. A negative Moller
+                    // flux factor is unphysical; such a pair contributes nothing.
+                    if (!(radicand > 0)) { continue; }
+
                     // Scale the number of collisions by multiplying by `min_N`
                     // to reflect the fact that we only sampled `max_N` pairs instead of `NI1*NI2`
                     Real const dL_dEcom = PhysConst::c * std::sqrt( radicand ) * min_N * w1[j_1] * w2[j_2] / dV / bin_size * dt; // m^-2 eV^-1
 
                     amrex::HostDevice::Atomic::Add(&dptr_data[bin], dL_dEcom);
-
-                    if (max_N == NI1) {
-                        i_1 += min_N;
-                    }
-                    if (max_N == NI2) {
-                        i_2 += min_N;
-                    }
+                    // fix_kk: i_1 / i_2 are advanced at the top of the loop now.
                 } // k
             }); // independent pairs
+
+            // fix_kk: ParallelFor is asynchronous on GPU, but `bins_1`, `bins_2`
+            // and `indep_pairs` are local to this iteration and the kernel above
+            // captured their device pointers (permutationPtr, offsetsPtr,
+            // collisionOffsetsPtr). Without a sync they are destroyed -- and
+            // their arena memory handed to the next box's allocations -- while
+            // the kernel may still be running, so it reads freed and reused
+            // memory. That is invisible with a single box (one iteration, and
+            // the device-to-host copy below synchronises), but with several
+            // boxes it produced non-finite, negative and wildly varying
+            // luminosities that differed run to run at fixed seed.
+            amrex::Gpu::streamSynchronize();
         } // boxes
     } // levels
 
