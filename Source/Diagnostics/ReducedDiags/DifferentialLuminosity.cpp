@@ -194,6 +194,7 @@ void DifferentialLuminosity::ComputeDiags (int step)
             amrex::ParticleReal * const AMREX_RESTRICT u1x = soa_1.m_rdata[PIdx::ux];
             amrex::ParticleReal * const AMREX_RESTRICT u1y = soa_1.m_rdata[PIdx::uy]; // v*gamma=p/m
             amrex::ParticleReal * const AMREX_RESTRICT u1z = soa_1.m_rdata[PIdx::uz];
+            uint64_t * const AMREX_RESTRICT idcpu1 = soa_1.m_idcpu;   // FCCEE-LUMI-FIX
             bool const species1_is_photon = species_1.AmIA<PhysicalSpecies::photon>();
 
             // Species 2
@@ -205,6 +206,7 @@ void DifferentialLuminosity::ComputeDiags (int step)
             amrex::ParticleReal * const AMREX_RESTRICT u2x = soa_2.m_rdata[PIdx::ux];
             amrex::ParticleReal * const AMREX_RESTRICT u2y = soa_2.m_rdata[PIdx::uy];
             amrex::ParticleReal * const AMREX_RESTRICT u2z = soa_2.m_rdata[PIdx::uz];
+            uint64_t * const AMREX_RESTRICT idcpu2 = soa_2.m_idcpu;   // FCCEE-LUMI-FIX
             bool const species2_is_photon = species_2.AmIA<PhysicalSpecies::photon>();
 
             // Extract low-level data
@@ -263,6 +265,18 @@ void DifferentialLuminosity::ComputeDiags (int step)
                     index_type const j_1 = indices_1[i_1];
                     index_type const j_2 = indices_2[i_2];
 
+                    // FCCEE-LUMI-FIX: advance the two cursors up front, so that the
+                    // `continue` below still steps them in lockstep with `k`.
+                    if (max_N == NI1) { i_1 += min_N; }
+                    if (max_N == NI2) { i_2 += min_N; }
+
+                    // FCCEE-LUMI-FIX: skip particles that have already been removed
+                    // from the simulation (scraped at a boundary, or otherwise
+                    // invalidated). Their momentum and weight are stale. The binary
+                    // collision modules guard on this; this diagnostic did not.
+                    if (idcpu1[j_1] == amrex::ParticleIdCpus::Invalid ||
+                        idcpu2[j_2] == amrex::ParticleIdCpus::Invalid) { continue; }
+
                     Real p1t=0, p1x=0, p1y=0, p1z=0; // components of 4-momentum of particle 1
                     Real const u1_sq =  u1x[j_1]*u1x[j_1] + u1y[j_1]*u1y[j_1] + u1z[j_1]*u1z[j_1];
                     if (species1_is_photon) {
@@ -312,27 +326,40 @@ void DifferentialLuminosity::ComputeDiags (int step)
 
                     total_luminosity += luminosity;
 
-                    // center of mass energy in eV
-                    Real const E_com = c_over_qe * std::sqrt(m1*m1*c2 + m2*m2*c2 + 2*(p1t*p2t - p1x*p2x - p1y*p2y - p1z*p2z));
+                    // FCCEE-LUMI-FIX: Mandelstam s is a difference of large, nearly
+                    // equal terms. For a nearly-collinear ultrarelativistic pair it
+                    // can round to a small negative value, making E_com NaN and the
+                    // bin index undefined. Such a pair is not binned (its
+                    // luminosity, ~sqrt(radicand), is ~0 anyway).
+                    Real const s_over_c2 = m1*m1*c2 + m2*m2*c2
+                                         + 2*(p1t*p2t - p1x*p2x - p1y*p2y - p1z*p2z);
+                    if (s_over_c2 > 0) {
+                        // center of mass energy in eV
+                        Real const E_com = c_over_qe * std::sqrt(s_over_c2);
 
-                    // determine particle bin
-                    int const bin = int(Math::floor((E_com-bin_min)/bin_size));
+                        // determine particle bin
+                        int const bin = int(Math::floor((E_com-bin_min)/bin_size));
 
-                    if ( bin>=0 && bin<num_bins ) {
-                        Real const dL_dEcom = luminosity / bin_size; // m^-2 eV^-1
+                        if ( bin>=0 && bin<num_bins ) {
+                            Real const dL_dEcom = luminosity / bin_size; // m^-2 eV^-1
 
-                        amrex::HostDevice::Atomic::Add(&dptr_data[bin], dL_dEcom);
+                            amrex::HostDevice::Atomic::Add(&dptr_data[bin], dL_dEcom);
+                        }
                     }
-
-                    if (max_N == NI1) {
-                        i_1 += min_N;
-                    }
-                    if (max_N == NI2) {
-                        i_2 += min_N;
-                    }
+                    // FCCEE-LUMI-FIX: i_1 / i_2 are advanced at the top of the loop.
                 } // k
                 amrex::HostDevice::Atomic::Add(&dptr_data[num_bins], total_luminosity);
             }); // independent pairs
+
+            // FCCEE-LUMI-FIX: the kernel above runs asynchronously on GPU, but
+            // `bins_1`, `bins_2` and `indep_pairs` are local to this iteration and
+            // the kernel captured their device pointers (permutationPtr,
+            // offsetsPtr, collisionOffsetsPtr). Without a sync they are destroyed,
+            // and their arena memory handed to the next box's allocations, while
+            // the kernel may still be reading them. Invisible with a single box;
+            // with several boxes it gave non-finite, negative and run-to-run
+            // varying luminosities at fixed seed.
+            amrex::Gpu::streamSynchronize();
         } // boxes
     } // levels
 
