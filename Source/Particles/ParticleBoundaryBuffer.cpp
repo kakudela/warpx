@@ -149,8 +149,14 @@ struct FindEmbeddedBoundaryIntersection {
 
         // Also record the real time on the destination
         dst.m_runtime_idata[m_step_index][dst_i] = m_step;
-        dst.m_runtime_rdata[m_delta_index][dst_i] = (1._rt- dt_fraction)*m_dt;
-        dst.m_runtime_rdata[m_time_index][dst_i] = m_cur_time + (1._rt - dt_fraction)*m_dt;
+        // fix_kk: match the domain-boundary convention above. The bisection
+        // rewinds the particle by dt_fraction*m_dt, so that is how long before
+        // the end of the step the crossing happened, and m_cur_time is the
+        // end-of-step time (WarpXEvolve.cpp advances cur_time before scraping).
+        // The previous form stored the complement (dt - rollback) in
+        // deltaTimeScraped and put timeScraped one full dt after the crossing.
+        dst.m_runtime_rdata[m_delta_index][dst_i] = dt_fraction*m_dt;
+        dst.m_runtime_rdata[m_time_index][dst_i] = m_cur_time - dt_fraction*m_dt;
 
         // Now that dt_fraction has be obtained (with bisect)
         // Save the corresponding position of the particle at the boundary
