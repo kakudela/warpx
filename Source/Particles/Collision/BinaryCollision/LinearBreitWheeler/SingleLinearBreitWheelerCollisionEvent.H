@@ -50,6 +50,8 @@
  * @param[in] probability_target_value if the probability threshold is exceeded, this is used
  * to determine by how much the event multiplier is reduced
  * @param[in] engine the random engine.
+ * @param[in] q2_1,q2_2 virtuality of each photon in units of (m_e c)^2, 0 for a real photon.
+ * FCCEE-SHAT4: no pair is produced if either exceeds s^/4, as in Guinea-Pig (pair_q2 = 2).
  */
 template <typename index_type>
 AMREX_GPU_HOST_DEVICE AMREX_INLINE
@@ -64,7 +66,9 @@ void SingleLinearBreitWheelerCollisionEvent (const amrex::ParticleReal& u1x, con
                                        const int& multiplier_ratio,
                                        const amrex::ParticleReal& probability_threshold,
                                        const amrex::ParticleReal& probability_target_value,
-                                       const amrex::RandomEngine& engine)
+                                       const amrex::RandomEngine& engine,
+                                       const amrex::ParticleReal q2_1 = 0,
+                                       const amrex::ParticleReal q2_2 = 0)
 {
     amrex::ParticleReal E_coll, v_coll, lab_to_COM_factor;
 
@@ -74,6 +78,16 @@ void SingleLinearBreitWheelerCollisionEvent (const amrex::ParticleReal& u1x, con
     BinaryCollisionUtils::get_collision_parameters(
         me*u1x, me*u1y, me*u1z, me*u2x, me*u2y, me*u2z, 0, 0,
         E_coll, v_coll, lab_to_COM_factor);
+
+    // FCCEE-SHAT4: virtuality cut Q^2 < s^/4 = (E_coll/2)^2, in units of (m_e c^2)^2
+    if (q2_1 > 0 || q2_2 > 0) {
+        const double half_E = static_cast<double>(E_coll) / (2.0 * PhysConst::m_e * PhysConst::c2);
+        const double shat4 = half_E * half_E;
+        if (static_cast<double>(q2_1) > shat4 || static_cast<double>(q2_2) > shat4) {
+            p_mask[pair_index] = false;
+            return;
+        }
+    }
 
     using namespace amrex::literals;
 

@@ -301,6 +301,17 @@ PhysicalParticleContainer::PhysicalParticleContainer (AmrCore* amr_core, int isp
 
     pp_species_name.query("qed_virtual_photons_do_beam_size_effect", m_qed_virtual_photons_do_beam_size_effect);
 
+    // FCCEE-SHAT4: upper limit of the virtual-photon virtuality. With "shat4"
+    // each virtual photon of this species stores its Q^2 / (m_e c)^2, and
+    // linear Breit-Wheeler rejects a pair if either photon has Q^2 > s^/4.
+    std::string q2_max = "me2";
+    pp_species_name.query("qed_virtual_photons_q2_max", q2_max);
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(q2_max == "me2" || q2_max == "shat4",
+        species_name + ".qed_virtual_photons_q2_max must be me2 or shat4.");
+    if (q2_max == "shat4") {
+        AddRealComp("q2");
+    }
+
 #endif
 
     // User-defined integer attributes

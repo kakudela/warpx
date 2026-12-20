@@ -1,4 +1,4 @@
-# FCC-ee fixes to WarpX (FCCEE-SCRAPE-FIX, FCCEE-LUMI-FIX)
+# FCC-ee fixes to WarpX (FCCEE-SCRAPE-FIX, FCCEE-LUMI-FIX, FCCEE-SHAT4)
 
 Changes made for the FCC-ee beam-beam studies, on branch `fccee-sync`
 (rebased onto upstream `BLAST-WarpX/warpx` development, 2026-11-18). Every
@@ -6,8 +6,38 @@ edit site carries a searchable label:
 
     FCCEE-SCRAPE-FIX   Source/Particles/ParticleBoundaryBuffer.cpp
     FCCEE-LUMI-FIX     Source/Diagnostics/ReducedDiags/DifferentialLuminosity.cpp
+    FCCEE-SHAT4        Source/Particles/Collision/BinaryCollision/ (branch fccee-shat4)
 
-`grep -rn "FCCEE-.*-FIX" Source` lists them all.
+`grep -rn "FCCEE-" Source` lists them all.
+
+## Virtuality cutoff Q^2 < s^/4 (FCCEE-SHAT4, branch `fccee-shat4`)
+
+A new option, not a bug fix. Off by default, so existing cards are unchanged.
+Set on each virtual-photon species:
+
+    vpho1.qed_virtual_photons_q2_max = shat4     # default: me2
+
+WarpX integrates the equivalent-photon spectrum up to Q^2 = m_e^2 and never
+assigns a Q^2. Guinea-Pig's default (pair_q2 = 2) samples Q^2 per photon up to
+E^2 and rejects a pair if either photon has Q^2 > s^/4. With `shat4`:
+
+1. `PhysicalParticleContainer.cpp`: the species gets a runtime attribute `q2`,
+   Q^2 / (m_e c)^2.
+2. `VirtualPhotonCreation.cpp`: photons come from two (x, Q^2) regions, as in
+   Guinea-Pig `mequiv` case 6 (without its helicity factor):
+   Q^2 in [x^2 m^2, m^2] (unchanged) and Q^2 in [m^2, E^2] with x flat in ln x.
+   The rate grows from (alpha/pi) ln^2(1/x_min) to
+   (alpha/pi) ln(1/x_min) [ln(1/x_min) + ln(E^2/m^2)], about 2x at the Z.
+   With the beam-size effect on, the displacement uses the stored Q^2.
+3. `LinearBreitWheeler/`: the collision is rejected if either photon has
+   Q^2 > (E_coll/2)^2 = s^/4. Species without `q2` count as Q^2 = 0.
+4. `LinearCompton/`: photons with Q^2 > m_e^2 are skipped, so radiative Bhabha
+   scattering is identical for `me2` and `shat4`.
+5. `VirtualPhotonQ2.H`: shared helper to find the `q2` attribute.
+
+Every photon with Q^2 <= m_e^2 always passes the cut (s^/4 >= m_e^2), so the
+`me2` pairs are a subset of the `shat4` pairs. Expected (EPA, x << 1):
+LL x1.23, BH x1.07-1.15, BW x1.00 relative to `me2`; sigma_LL 16.3 mb vs 13.3 mb.
 
 ## Luminosity diagnostic (FCCEE-LUMI-FIX)
 

@@ -2425,6 +2425,16 @@ Particle initialization
       * ``<virtual_photon_species>.qed_virtual_photons_multiplier`` (``int``), sampling factor for the virtual photons.
         A sampling factor of ``f`` means that the number of virtual photons is multiplied by ``f``, while their weights are divided by ``f``.
 
+    Optional:
+
+      * ``<virtual_photon_species>.qed_virtual_photons_q2_max`` (``string``, ``me2`` or ``shat4``, default ``me2``), upper limit of the photon virtuality :math:`Q^2`.
+        With ``me2`` the photon spectrum is integrated over :math:`x^2 m_e^2 c^2 < Q^2 < m_e^2 c^2`.
+        With ``shat4`` each virtual photon is also sampled with :math:`m_e^2 c^2 < Q^2 < E^2/c^2` (:math:`E` the energy of the parent particle) and stores :math:`Q^2/(m_e c)^2` in the runtime attribute ``q2``;
+        linear Breit-Wheeler collisions then produce no pair if either photon has :math:`Q^2 > \hat{s}/4`, with :math:`\hat{s}` the squared centre-of-mass energy of the two photons.
+        This is the default of Guinea-Pig (``pair_q2 = 2``), without its helicity factor :math:`[1+(1-x)^2]/2`.
+        It roughly doubles the number of virtual photons, most of which cannot produce a pair.
+        Linear Compton collisions only use photons with :math:`Q^2 < m_e^2 c^2`, so radiative Bhabha scattering is the same for both settings.
+
     The virtual photons can undergo collisions via the linear Breit-Wheeler or linear Compton processes.
     This is useful to model incoherent beam-beam effects in colliders (e.g. pair generation, radiative Bhabha scattering).
     This QED feature is separated from the strong-field QED modules (quantum synchrotron and non-linear Breit-Wheeler).

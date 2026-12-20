@@ -9,6 +9,7 @@
 #define LINEAR_BREIT_WHEELER_COLLISION_FUNC_H_
 
 #include "SingleLinearBreitWheelerCollisionEvent.H"
+#include "Particles/Collision/BinaryCollision/VirtualPhotonQ2.H"
 
 #include "Particles/Collision/CollisionFuncBase.H"
 #include "Particles/Collision/BinaryCollision/BinaryCollisionUtils.H"
@@ -58,7 +59,7 @@ public:
      */
     LinearBreitWheelerCollisionFunc (
             const std::string& collision_name,
-            MultiParticleContainer const * const /*mypc*/,
+            MultiParticleContainer const * const mypc,
             const bool isSameSpecies) :
         m_isSameSpecies{isSameSpecies}
     {
@@ -90,6 +91,12 @@ public:
         m_exe.m_probability_threshold = m_probability_threshold;
         m_exe.m_probability_target_value = m_probability_target_value;
         m_exe.m_isSameSpecies = m_isSameSpecies;
+
+        // FCCEE-SHAT4: species carrying a per-photon Q^2 (virtual photons with
+        // qed_virtual_photons_q2_max = shat4); -1 means Q^2 = 0 (real photon)
+        const auto q2_idx = collision::binarycollision::virtualphotons::q2RuntimeIndices(collision_name, mypc);
+        m_exe.m_q2_idx_1 = q2_idx[0];
+        m_exe.m_q2_idx_2 = q2_idx[1];
     }
 
     struct Executor {
@@ -167,6 +174,12 @@ public:
             amrex::ParticleReal * const AMREX_RESTRICT u2z = soa_2.m_rdata[PIdx::uz];
             uint64_t* AMREX_RESTRICT idcpu2 = soa_2.m_idcpu;
 
+            // FCCEE-SHAT4: per-photon Q^2 / (m_e c)^2, or nullptr for Q^2 = 0
+            amrex::ParticleReal const * const AMREX_RESTRICT q2_1 =
+                (m_q2_idx_1 >= 0) ? soa_1.m_runtime_rdata[m_q2_idx_1] : nullptr;
+            amrex::ParticleReal const * const AMREX_RESTRICT q2_2 =
+                (m_q2_idx_2 >= 0) ? soa_2.m_runtime_rdata[m_q2_idx_2] : nullptr;
+
             // Number of macroparticles of each species
             const index_type NI1 = I1e - I1s;
             const index_type NI2 = I2e - I2s;
@@ -200,7 +213,9 @@ public:
                         m_event_multiplier, multiplier_ratio,
                         m_probability_threshold,
                         m_probability_target_value,
-                        engine);
+                        engine,
+                        q2_1 ? q2_1[ I1[i1] ] : amrex::ParticleReal(0),
+                        q2_2 ? q2_2[ I2[i2] ] : amrex::ParticleReal(0));
                     // Remove pair reaction weight from the colliding particles' weights
                     if (p_mask[pair_index]) {
                         BinaryCollisionUtils::remove_weight_from_colliding_particle(
@@ -222,6 +237,8 @@ public:
         amrex::ParticleReal m_probability_threshold;
         amrex::ParticleReal m_probability_target_value;
         bool m_isSameSpecies;
+        int m_q2_idx_1 = -1; // FCCEE-SHAT4: runtime index of "q2" in species 1, or -1
+        int m_q2_idx_2 = -1; // FCCEE-SHAT4: runtime index of "q2" in species 2, or -1
         bool m_computeSpeciesDensities = false;
         bool m_computeSpeciesTemperatures = false;
         bool m_need_product_data = false;

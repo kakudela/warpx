@@ -70,6 +70,19 @@ void GenerateVirtualPhotons (MultiParticleContainer* mypc){
             sampling_factor > 0.0_rt,
             "qed_virtual_photons_multiplier must be strictly positive.");
 
+        // FCCEE-SHAT4: with qed_virtual_photons_q2_max = shat4 the photons are
+        // sampled as in Guinea-Pig (physicalTools.h, mequiv case 6, without its
+        // helicity factor), from two regions of (x, Q^2), each flat in ln Q^2:
+        //   region 1: Q^2 in [x^2 m^2, m^2], dn ~ ln(1/x^2) dx/x  (the usual one)
+        //   region 2: Q^2 in [m^2, E^2],     dn ~ ln(E^2/m^2) dx/x
+        // with E the primary energy, and Q^2 / (m_e c)^2 is stored in "q2".
+        // The cut Q^2 < s^/4 is applied per collision (LinearBreitWheeler).
+        // Region 1 alone, with no stored Q^2, is the default (me2).
+        std::string q2_max = "me2";
+        pp_species_name.query("qed_virtual_photons_q2_max", q2_max);
+        const bool store_q2 = (q2_max == "shat4");
+        const int q2_comp = store_q2 ? vphotons.GetRealCompIndex("q2") : -1;
+
         amrex::Real const alpha_over_pi = PhysConst::alpha / MathConst::pi;
         amrex::Real constexpr inv_c2 = PhysConst::inv_c2;
         amrex::Real const mass = primary.getMass();
@@ -111,7 +124,13 @@ void GenerateVirtualPhotons (MultiParticleContainer* mypc){
                     const amrex::ParticleReal y_min = vphoton_min_energy * inv_c2 / (gamma * mass);
                     const amrex::ParticleReal lny = std::log( y_min );
                     // Number of virtual photons per primary particle
-                    const amrex::Real r_photons = alpha_over_pi * lny * lny * sampling_factor;
+                    amrex::Real r_photons = alpha_over_pi * lny * lny * sampling_factor;
+                    if (store_q2) {
+                        // FCCEE-SHAT4: region 2, ln(1/y_min) * ln(E^2/m^2)
+                        const amrex::ParticleReal lns4 = 2.0_prt * std::log(gamma);
+                        r_photons += alpha_over_pi * amrex::max(-lny, 0.0_prt)
+                                     * amrex::max(lns4, 0.0_prt) * sampling_factor;
+                    }
 
                     // `n_photons` must be an integer, but must average to `r_photons` over many realizations
                     // This is achieved by adding a random number between 0 and 1, and taking the integer part.
@@ -158,6 +177,10 @@ void GenerateVirtualPhotons (MultiParticleContainer* mypc){
                 for (int ia = 0; ia < PIdx::nattribs; ++ia) {
                     pa_vp[ia] = soa_vp.GetRealData(ia).data();
                 }
+
+                // FCCEE-SHAT4: per-photon Q^2 / (m_e c)^2, if this species stores it
+                amrex::ParticleReal* AMREX_RESTRICT q2_vp =
+                    store_q2 ? soa_vp.GetRealData(q2_comp).data() : nullptr;
 
                 // Capture the starting PID for use in the GPU kernel
                 const amrex::Long pid_start = pid;
@@ -207,18 +230,33 @@ void GenerateVirtualPhotons (MultiParticleContainer* mypc){
                     const amrex::Real y_min = vphoton_min_energy / (mass * gamma_primary * PhysConst::c2);
                     const amrex::Real umin = 0._rt;
                     const amrex::Real umax = std::log(y_min) * std::log(y_min);
+                    // FCCEE-SHAT4: weights of the two (x, Q^2) regions
+                    const amrex::ParticleReal lnxmin = amrex::max(-std::log(y_min), 0.0_prt);
+                    const amrex::ParticleReal lns4 = amrex::max(2.0_prt * std::log(gamma_primary), 0.0_prt);
 
                     for (int j = 0; j < num_vp_data[i]; j++)
                     {
-                        // Sample frac_energy from a probability distribution function
-                        // that is proportional to log(frac_energy)/frac_energy
-                        // (formula 99.16 in Berestetskii et al.)
-                        // using the method of the inverse cumulative distributionfunction
+                        amrex::ParticleReal frac_energy = 0.0_prt;
+                        amrex::ParticleReal q2 = 0.0_prt; // Q^2 / (m_e c)^2, used only if store_q2
+                        if (!store_q2 || amrex::Random(engine) * (lnxmin + lns4) < lnxmin) {
+                            // Sample frac_energy from a probability distribution function
+                            // that is proportional to log(frac_energy)/frac_energy
+                            // (formula 99.16 in Berestetskii et al.)
+                            // using the method of the inverse cumulative distributionfunction
 
-                        // Draw a random number between umin and umax
-                        const amrex::ParticleReal rnd = (umax - umin) * amrex::Random(engine) + umin ;
-                        // Fractional energy of the photon, often denoted as y (or x)
-                        const amrex::ParticleReal frac_energy = std::exp( - std::sqrt(rnd) );
+                            // Draw a random number between umin and umax
+                            const amrex::ParticleReal rnd = (umax - umin) * amrex::Random(engine) + umin ;
+                            // Fractional energy of the photon, often denoted as y (or x)
+                            frac_energy = std::exp( - std::sqrt(rnd) );
+                            if (store_q2) {
+                                // region 1: Q^2 log-uniform in [x^2 m^2, m^2]
+                                q2 = std::pow(frac_energy, 2.0_prt * (1.0_prt - amrex::Random(engine)));
+                            }
+                        } else {
+                            // region 2: x log-uniform in [y_min, 1], Q^2 log-uniform in [m^2, E^2]
+                            frac_energy = std::exp(-lnxmin * amrex::Random(engine));
+                            q2 = std::exp(lns4 * amrex::Random(engine));
+                        }
                         // Energy of the virtual photon
                         const amrex::ParticleReal vphoton_energy = frac_energy * gamma_primary * PhysConst::c;
 
@@ -243,7 +281,10 @@ void GenerateVirtualPhotons (MultiParticleContainer* mypc){
                             // which implies that Q2 can be sampled as
                             // Q2 = Q2_min * (Q2_max / Q2_min)^(rnd)
                             // where rnd is a random number uniformly distributed between 0 and 1
-                            const amrex::ParticleReal radius = PhysConst::reduced_compton_wavelength * std::pow(frac_energy,  -amrex::Random(engine))  / std::sqrt(1._rt - frac_energy);
+                            // FCCEE-SHAT4: with a stored Q^2, use it (same distribution in region 1)
+                            const amrex::ParticleReal radius = store_q2 ?
+                                PhysConst::reduced_compton_wavelength / std::sqrt(q2 * (1._rt - frac_energy)) :
+                                PhysConst::reduced_compton_wavelength * std::pow(frac_energy,  -amrex::Random(engine))  / std::sqrt(1._rt - frac_energy);
 
                             const amrex::ParticleReal theta = 2.0_rt * MathConst::pi * amrex::Random(engine);
                             const amrex::ParticleReal cos_theta = std::cos(theta);
@@ -286,6 +327,7 @@ void GenerateVirtualPhotons (MultiParticleContainer* mypc){
                         pa_vp[PIdx::phi][ip] = phi;
 #endif
                         pa_vp[PIdx::w][ip] = w / sampling_factor;
+                        if (store_q2) { q2_vp[ip] = q2; } // FCCEE-SHAT4
                         pid_vp[ip] = amrex::SetParticleIDandCPU(pid_start + ip, cpuid);
                     } // vphoton loop
                 });
